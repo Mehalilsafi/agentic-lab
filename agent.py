@@ -14,69 +14,78 @@ client = OpenAI(
 )
 
 MODEL = "openai/gpt-oss-20b"
+MAX_ITERATIONS = 5
 
-messages = [
-    {
-        "role": "system",
-        "content": (
-            "You are a research assistant. Use search to find relevant pages, "
-            "then fetch_page to read the most promising ones before answering. "
-            "Cite the URLs you actually read."
-        ),
-    },
-    {"role": "user", "content": "When and where was coffee first cultivated?"},
-]
-
-
-completion = client.chat.completions.create(
-    model=MODEL,
-    messages=messages,
-    tools=TOOLS,
-    temperature=0,
-    max_completion_tokens=2000,
+SYSTEM_PROMPT = (
+    "You are a research assistant. Use search to find relevant pages, "
+    "then fetch_page to read the most promising ones before answering. "
+    "Cite the URLs you actually read."
 )
-message = completion.choices[0].message
-print("call 1 finish_reason:", completion.choices[0].finish_reason)
-print("call 1 prompt_tokens:", completion.usage.prompt_tokens)
-
-messages.append({
-    "role": "assistant",
-    "content": message.content,
-    "tool_calls": [tool_call.model_dump() for tool_call in message.tool_calls],
-})
 
 
-for tool_call in message.tool_calls:
+def run_tool(tool_call) -> str:
     name = tool_call.function.name
-    args = json.loads(tool_call.function.arguments)
-    print(f"\n>>> model asked for: {name}({args})")
-
     if name not in AVAILABLE_TOOLS:
-        result = f"Error: there is no tool named '{name}'. Available tools: {list(AVAILABLE_TOOLS)}"
-    else:
-        result = AVAILABLE_TOOLS[name](**args)
-    print(f"    result: {len(result)} characters")
+        return f"Error: there is no tool named '{name}'. Available tools: {list(AVAILABLE_TOOLS)}"
 
-    messages.append({
-        "role": "tool",
-        "tool_call_id": tool_call.id,
-        "content": result,
-    })
+    try:
+        args = json.loads(tool_call.function.arguments)
+    except json.JSONDecodeError:
+        return f"Error: the arguments were not valid JSON: {tool_call.function.arguments}"
 
-# Call 2: the model reads the results.
-completion = client.chat.completions.create(
-    model=MODEL,
-    messages=messages,
-    tools=TOOLS,
-    temperature=0,
-    max_completion_tokens=2000,
-)
-message = completion.choices[0].message
-print("\ncall 2 finish_reason:", completion.choices[0].finish_reason)
-print("call 2 prompt_tokens:", completion.usage.prompt_tokens)
-print("call 2 content:", message.content)
+    return AVAILABLE_TOOLS[name](**args)
 
-if message.tool_calls:
-    print("\nThe model wants MORE tools, but this script stops here:")
-    for tool_call in message.tool_calls:
-        print(f"    {tool_call.function.name}({tool_call.function.arguments})")
+
+def run_agent(question: str) -> str:
+    # Agent state: created fresh inside the function on every run.
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": question},
+    ]
+
+    iteration = 0
+    while iteration < MAX_ITERATIONS:
+        iteration += 1
+        print(f"\n========== iteration {iteration} ==========")
+
+        completion = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            tools=TOOLS,
+            temperature=0,
+            max_completion_tokens=2000,
+        )
+        message = completion.choices[0].message
+        finish_reason = completion.choices[0].finish_reason
+        print(f"finish_reason: {finish_reason} | prompt_tokens: {completion.usage.prompt_tokens} | messages: {len(messages)}")
+
+        # Stop condition: no tool calls means this is the final answer.
+        if not message.tool_calls:
+            if finish_reason == "length":
+                print("WARNING: the answer was cut off (finish_reason=length)")
+            return message.content
+
+        messages.append({
+            "role": "assistant",
+            "content": message.content,
+            "tool_calls": [tool_call.model_dump() for tool_call in message.tool_calls],
+        })
+
+        for tool_call in message.tool_calls:
+            print(f">>> {tool_call.function.name}({tool_call.function.arguments})")
+            result = run_tool(tool_call)
+            print(f"    result: {len(result)} characters")
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": result,
+            })
+
+
+    return f"Stopped after {MAX_ITERATIONS} iterations without a final answer."
+
+
+if __name__ == "__main__":
+    answer = run_agent("When and where was coffee first cultivated?")
+    print("\n========== FINAL ANSWER ==========")
+    print(answer)
