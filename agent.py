@@ -2,8 +2,10 @@ import json
 import os
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import BadRequestError, OpenAI
+from pydantic import ValidationError
 
+from models import Brief
 from tools import AVAILABLE_TOOLS, TOOLS
 
 load_dotenv()
@@ -15,6 +17,7 @@ client = OpenAI(
 
 MODEL = "openai/gpt-oss-20b"
 MAX_ITERATIONS = 5
+MAX_BRIEF_ATTEMPTS = 3
 
 SYSTEM_PROMPT = (
     "You are a research assistant. Use search to find relevant pages, "
@@ -38,26 +41,71 @@ def run_tool(tool_call) -> str:
     return AVAILABLE_TOOLS[name](**args)
 
 
-def run_agent(question: str) -> str:
+def write_brief(messages: list[dict]) -> Brief | None:
+    """Last call: no tools, only turn the research into a Brief."""
+    messages.append({
+        "role": "user",
+        "content": (
+            "Now write the final research brief using only the research above. "
+            "Return JSON with exactly these fields: "
+            "summary (one short paragraph, plain text), "
+            "key_points (a list of 3 to 6 plain strings, one sentence each, no objects), "
+            "sources (a list of plain strings: only the full URLs of pages you read with fetch_page)."
+        ),
+    })
+
+    for attempt in range(1, MAX_BRIEF_ATTEMPTS + 1):
+        try:
+            completion = client.chat.completions.create(
+                model=MODEL,
+                messages=messages,
+                temperature=0,
+                max_completion_tokens=2000,
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "brief",
+                        "strict": True,
+                        "schema": Brief.model_json_schema(),
+                    },
+                },
+            )
+            brief = Brief.model_validate_json(completion.choices[0].message.content or "")
+        except (BadRequestError, ValidationError) as e:
+            # Groq refused the JSON, or Pydantic did. Tell the model why, then try again.
+            print(f"attempt {attempt} failed: {e}")
+            messages.append({
+                "role": "user",
+                "content": f"Your JSON was rejected: {e}\nWrite the brief again with all three fields.",
+            })
+            continue
+
+        print(f"attempt {attempt} worked | prompt_tokens: {completion.usage.prompt_tokens}")
+        # The schema allows empty strings, so remove empty key points here.
+        brief.key_points = [point for point in brief.key_points if point.strip()]
+        return brief
+
+    return None
+
+
+def run_agent(question: str) -> Brief | None:
     # Agent state: created fresh inside the function on every run.
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": question},
     ]
 
+    pages_read = []
+
     iteration = 0
     while iteration < MAX_ITERATIONS:
         iteration += 1
         print(f"\n========== iteration {iteration} ==========")
 
-        # The model cannot see MAX_ITERATIONS, so on the last turn we turn tools off.
-        is_last_iteration = iteration == MAX_ITERATIONS
-
         completion = client.chat.completions.create(
             model=MODEL,
             messages=messages,
             tools=TOOLS,
-            tool_choice="none" if is_last_iteration else "auto",
             temperature=0,
             max_completion_tokens=2000,
         )
@@ -65,16 +113,10 @@ def run_agent(question: str) -> str:
         finish_reason = completion.choices[0].finish_reason
         print(f"finish_reason: {finish_reason} | prompt_tokens: {completion.usage.prompt_tokens} | messages: {len(messages)}")
 
-        # Stop condition: no tool calls means this is the final answer.
+        # Stop condition: no tool calls means the research is finished.
         if not message.tool_calls:
-            if finish_reason == "length":
-                print("WARNING: the answer was cut off (finish_reason=length)")
-
-            print("\n--- messages sent in the last request ---")
-            for i, m in enumerate(messages):
-                print(i, m["role"], len(m["content"] or ""), "characters")
-
-            return message.content
+            messages.append({"role": "assistant", "content": message.content})
+            break
 
         messages.append({
             "role": "assistant",
@@ -92,11 +134,36 @@ def run_agent(question: str) -> str:
                 "content": result,
             })
 
+            if tool_call.function.name == "fetch_page" and not result.startswith("Error"):
+                pages_read.append(json.loads(tool_call.function.arguments)["url"])
 
-    return f"Stopped after {MAX_ITERATIONS} iterations without a final answer."
+    # We get here when the model is done, or when it used all its iterations.
+    # Both ways we still write a brief from what was found.
+    print("\n========== writing the brief ==========")
+    brief = write_brief(messages)
+
+    # Pydantic checks the shape. Only our own code can check that a source was really read.
+    if brief:
+        for source in brief.sources:
+            if source not in pages_read:
+                print(f"WARNING: this source was never read: {source}")
+
+    return brief
 
 
 if __name__ == "__main__":
-    answer = run_agent("how the llm got invented ")
-    print("\n========== FINAL ANSWER ==========")
-    print(answer)
+    brief = run_agent("how the llm got invented ")
+
+    if brief:
+        print("\n========== FINAL BRIEF ==========")
+        print(brief.summary)
+
+        print("\nKey points:")
+        for point in brief.key_points:
+            print("-", point)
+
+        print("\nSources:")
+        for source in brief.sources:
+            print("-", source)
+    else:
+        print("\nNo brief: every attempt failed.")
