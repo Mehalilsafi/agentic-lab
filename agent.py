@@ -18,7 +18,9 @@ MAX_ITERATIONS = 5
 
 SYSTEM_PROMPT = (
     "You are a research assistant. Use search to find relevant pages, "
-    "then fetch_page to read the most promising ones before answering. "
+    "then fetch_page to read the most promising ones. "
+    "You have a limited budget: read at most 2 pages, then write your final answer. "
+    "Do not keep searching once you can answer the question. "
     "Cite the URLs you actually read."
 )
 
@@ -48,10 +50,14 @@ def run_agent(question: str) -> str:
         iteration += 1
         print(f"\n========== iteration {iteration} ==========")
 
+        # The model cannot see MAX_ITERATIONS, so on the last turn we turn tools off.
+        is_last_iteration = iteration == MAX_ITERATIONS
+
         completion = client.chat.completions.create(
             model=MODEL,
             messages=messages,
             tools=TOOLS,
+            tool_choice="none" if is_last_iteration else "auto",
             temperature=0,
             max_completion_tokens=2000,
         )
@@ -63,6 +69,11 @@ def run_agent(question: str) -> str:
         if not message.tool_calls:
             if finish_reason == "length":
                 print("WARNING: the answer was cut off (finish_reason=length)")
+
+            print("\n--- messages sent in the last request ---")
+            for i, m in enumerate(messages):
+                print(i, m["role"], len(m["content"] or ""), "characters")
+
             return message.content
 
         messages.append({
@@ -86,6 +97,6 @@ def run_agent(question: str) -> str:
 
 
 if __name__ == "__main__":
-    answer = run_agent("When and where was coffee first cultivated?")
+    answer = run_agent("how the llm got invented ")
     print("\n========== FINAL ANSWER ==========")
     print(answer)
